@@ -522,3 +522,52 @@ def test_condition_into_distinct_buffers_no_cross_shot_aliasing():
     p_ref = quiet.copy()
     eng.condition_into(sx_c, p_ref, True)
     np.testing.assert_allclose(p_c, p_ref, atol=1e-15, rtol=0.0)
+
+
+def _reg_model():
+    return stim.DetectorErrorModel("""
+        error(0.1) D0 D3 L0
+        error(0.1) D0
+        error(0.1) D1 D4
+        error(0.1) D1
+        error(0.1) D2 D5
+        error(0.1) D2
+    """)
+
+
+@pytest.mark.parametrize("strength", [0.0, -0.5, float("nan"), float("inf")])
+def test_reg_strength_rejects_nonpositive_or_nonfinite(strength):
+    with pytest.raises(ValueError, match="reg_strength"):
+        BSDMWPM(None, _reg_model(), sector_map=((3, 4, 5), (0, 1, 2), ()), reg_strength=strength)
+
+
+def test_reg_strength_scales_only_raised_dirty_probabilities():
+    """reg_strength multiplies the conditioned probabilities the witness raises, kept at least at quiet."""
+    kwargs = dict(sector_map=((3, 4, 5), (0, 1, 2), ()), damping=0.0, dirty_tol=0.0)
+    plain = BSDMWPM(None, _reg_model(), **kwargs)
+    reg = BSDMWPM(None, _reg_model(), reg_strength=0.5, **kwargs)
+    quiet = np.clip(plain.conditioner.quiet_priors, 1e-15, 1.0 - 1e-15)
+    for shot in ([1, 0, 0, 0, 0, 0], [1, 1, 0, 0, 0, 0], [0, 1, 1, 1, 0, 0]):
+        cond = plain.conditioner.condition_shot(np.array(shot, dtype=np.uint8))
+        idx = cond.dirty_indices.astype(np.int64)
+        p_dyn = np.clip(cond.p_dyn_dirty, 1e-15, 1.0 - 1e-15)
+        np.testing.assert_array_equal(plain._regularized(idx, cond.p_dyn_dirty), p_dyn)
+        got = reg._regularized(idx, cond.p_dyn_dirty)
+        raised = p_dyn > quiet[idx]
+        np.testing.assert_allclose(got[raised], np.maximum(quiet[idx][raised], 0.5 * p_dyn[raised]))
+        np.testing.assert_array_equal(got[~raised], p_dyn[~raised])
+        assert reg.decode_shot(np.array(shot, dtype=np.uint8)).status == Status.OK_VALID
+
+
+def test_reg_strength_one_matches_default_predictions():
+    circuit = stim.Circuit.generated(
+        "surface_code:rotated_memory_z", distance=3, rounds=3, after_clifford_depolarization=0.01
+    )
+    dem = circuit.detector_error_model(decompose_errors=True)
+    shots = circuit.compile_detector_sampler(seed=7).sample(300)
+    plain, reg = BSDMWPM(circuit, dem), BSDMWPM(circuit, dem, reg_strength=1.0)
+    for shot in shots:
+        a, b = plain.decode_shot(shot), reg.decode_shot(shot)
+        assert a.status == b.status
+        if a.pred_obs is not None:
+            np.testing.assert_array_equal(a.pred_obs, b.pred_obs)

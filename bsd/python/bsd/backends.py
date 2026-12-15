@@ -88,16 +88,37 @@ class _BSDBackendBase:
 
 
 class BSDMWPM(_BSDBackendBase):
-    """BSD + PyMatching 2 via in-place dirty-edge reweighting and dirty-only restore."""
+    """BSD + PyMatching 2 via in-place dirty-edge reweighting and dirty-only restore.
+
+    ``reg_strength`` regularizes the information the opposite (witness) sector propagates to the primary
+    matching graph, as the regularization strength of correlated matching (``global_reg_strength`` of
+    PyMatching) does for the reweighting after the first matching pass: correlated matching lowers the weight
+    of an edge to that of ``min(0.5, s * P(edge | witness))``, and never raises it. Here, when the witness
+    syndrome raises the probability of a primary edge above its quiet value (its probability given a quiet
+    witness syndrome), the conditioned probability is multiplied by ``s``, and kept at least at the quiet
+    value: ``p = max(p_quiet, s * p_dyn)``. Probabilities that the witness lowers are kept, since correlated
+    matching has no counterpart for them. ``reg_strength = 1`` is standard BSD-MWPM, and smaller values
+    propagate less of the witness information, down to the quiet primary graph (``reg_strength -> 0``).
+    """
 
     _reciprocal_backend = "mwpm"
 
     def __init__(
-        self, circuit: stim.Circuit | None, full_dem: stim.DetectorErrorModel | None = None, **kwargs
+        self,
+        circuit: stim.Circuit | None,
+        full_dem: stim.DetectorErrorModel | None = None,
+        *,
+        reg_strength: float = 1.0,
+        **kwargs,
     ):
         import pymatching
 
+        if not (np.isfinite(reg_strength) and reg_strength > 0.0):
+            raise ValueError("reg_strength must be positive")
+        self.reg_strength = float(reg_strength)
         super().__init__(circuit, full_dem, **kwargs)
+        if self.reg_strength != 1.0 and self.conditioner.reciprocal_engine is not None:
+            raise NotImplementedError("reg_strength is not implemented for BSD-2P two-pass decoding")
         g = self.graph
         seen: set[tuple[int, ...]] = set()
         self.pm = pymatching.Matching()
@@ -132,12 +153,22 @@ class BSDMWPM(_BSDBackendBase):
                 self.edges_meta.append((rows[0], rows[1], fids, w))
         self.pm.ensure_num_fault_ids(self.nl)
         self._quiet_weights = np.array([edge[3] for edge in self.edges_meta], dtype=np.float64)
+        self._quiet_probs = np.clip(np.asarray(self.conditioner.quiet_priors, dtype=np.float64), 1e-15, 1.0 - 1e-15)
         self._ug = getattr(self.pm, "_matching_graph", None)
         self._has_fast_weights = hasattr(self._ug, "set_edge_weights_by_index")
         if self._has_fast_weights:
             # Warm-compile internal C++ Mwpm once so shot #1 hits the zero-rebuild direct mutator.
             _ = self.pm.decode(np.zeros(len(g.primary), dtype=np.uint8))
         self._bind_reciprocal()
+
+    def _regularized(self, dirty_indices: np.ndarray, p_dyn_dirty: np.ndarray) -> np.ndarray:
+        """Return the conditioned probabilities of the dirty edges, regularized with ``reg_strength``."""
+        probs = np.clip(p_dyn_dirty, 1e-15, 1.0 - 1e-15)
+        if self.reg_strength == 1.0 or probs.size == 0:
+            return probs
+        quiet = self._quiet_probs[np.asarray(dirty_indices, dtype=np.int64)]
+        raised = probs > quiet
+        return np.where(raised, np.maximum(quiet, self.reg_strength * probs), probs)
 
     def decode_shot(self, det_row: np.ndarray) -> DecodeResult:
         cond = self.conditioner.condition_shot(det_row)
@@ -150,7 +181,7 @@ class BSDMWPM(_BSDBackendBase):
             s_eff = cond.s_z
             l_flip = 0
             if idx.size:
-                probs = np.clip(cond.p_dyn_dirty, 1e-15, 1.0 - 1e-15)
+                probs = self._regularized(idx, cond.p_dyn_dirty)
                 if np.any(probs > 0.5):
                     # Exact gauge complementation keeps all edge weights >= 0 so PyMatching
                     # mutates Mwpm::flooder.graph directly in O(|dirty|) without rebuilding.
@@ -174,7 +205,7 @@ class BSDMWPM(_BSDBackendBase):
                     self._ug.set_edge_weights_by_index(idx, self._quiet_weights[idx])
         else:
             emeta = self.edges_meta
-            probs = np.clip(cond.p_dyn_dirty, 1e-15, 1.0 - 1e-15)
+            probs = self._regularized(cond.dirty_indices, cond.p_dyn_dirty)
             weights = np.log((1.0 - probs) / probs)
             try:
                 for j, w in zip(cond.dirty_indices, weights):
